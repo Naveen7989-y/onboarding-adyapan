@@ -5,7 +5,48 @@ import { loadHrStamp, type HrStamp } from "./hr-stamp";
 import type { Invitation } from "@shared/model";
 import { getDocument, Util } from "pdfjs-dist/legacy/build/pdf.mjs";
 
-async function findHrSignatureSpace(source: Buffer, size: { width: number; height: number }, ink: HrStamp["ink"]) {
+type TextWord = { text: string; x: number; y: number; right: number; upper: number };
+type TextLine = { text: string; x: number; y: number; right: number; upper: number; words: TextWord[] };
+
+function groupLines(words: TextWord[]): TextLine[] {
+  const sorted = [...words].sort((a, b) => b.y - a.y || a.x - b.x);
+  const rows: TextWord[][] = [];
+  for (const w of sorted) {
+    const row = rows.find(r => Math.abs(r[0].y - w.y) <= 4);
+    if (row) row.push(w);
+    else rows.push([w]);
+  }
+  const segments: TextLine[] = [];
+  for (const row of rows) {
+    row.sort((a, b) => a.x - b.x);
+    let cur: TextLine | null = null;
+    for (const w of row) {
+      if (cur && w.x - cur.right <= 45) {
+        cur.words.push(w);
+        cur.y = Math.min(cur.y, w.y);
+        cur.right = Math.max(cur.right, w.right);
+        cur.upper = Math.max(cur.upper, w.upper);
+      } else {
+        if (cur) {
+          cur.text = cur.words.map(item => item.text).join(" ");
+          segments.push(cur);
+        }
+        cur = { text: w.text, x: w.x, y: w.y, right: w.right, upper: w.upper, words: [w] };
+      }
+    }
+    if (cur) {
+      cur.text = cur.words.map(item => item.text).join(" ");
+      segments.push(cur);
+    }
+  }
+  return segments;
+}
+
+async function findHrSignatureSpace(
+  source: Buffer,
+  size: { width: number; height: number },
+  ink: HrStamp["ink"],
+): Promise<{ x: number; y: number } | undefined> {
   try {
     const task = getDocument({ data: new Uint8Array(source), useSystemFonts: false });
     try {
@@ -13,7 +54,7 @@ async function findHrSignatureSpace(source: Buffer, size: { width: number; heigh
       const last = await document.getPage(document.numPages);
       const view = last.getViewport({ scale: 1 / last.userUnit });
       const { items } = await last.getTextContent();
-      const words = items.flatMap(item => {
+      const words: TextWord[] = items.flatMap(item => {
         if (!("str" in item) || !item.str.trim()) return [];
         const [, , , , x, top] = Util.transform(view.transform, item.transform);
         const y = view.height - top;
@@ -32,6 +73,52 @@ async function findHrSignatureSpace(source: Buffer, size: { width: number; heigh
         const fits = left >= 0 && right <= view.width && capTop >= 0 && top <= view.height;
         const overlaps = words.some(word => word !== label && word.x < right && word.right > left
           && word.y < top && word.upper > capTop);
+        if (fits && !overlaps) return { x, y };
+      }
+
+      const lines = groupLines(words);
+      // Match the inline "HR Manager:" signature line (with "For ... Adyapan" above or "Date:" below).
+      for (const line of lines) {
+        if (!/^HR\s+MANAGER\s*:/i.test(line.text)) continue;
+        const hrStart = line.words[0];
+        const colonWord = line.words.find(w => w.text.includes(":")) ?? line.words[line.words.length - 1];
+        const hasCompanyAbove = lines.some(other =>
+          other !== line && other.y > hrStart.y && other.y - hrStart.y < 55
+          && Math.abs(other.x - hrStart.x) < 40 && /\b(?:FOR|ADYAPAN)\b/i.test(other.text));
+        const hasDateBelow = lines.some(other =>
+          other !== line && hrStart.y > other.y && hrStart.y - other.y < 55
+          && Math.abs(other.x - hrStart.x) < 40 && /\bDATE\s*:/i.test(other.text));
+        if (!hasCompanyAbove && !hasDateBelow) continue;
+
+        const labelRight = /:\s*$/.test(colonWord.text)
+          ? colonWord.right
+          : hrStart.x + Math.min(colonWord.right - hrStart.x, 72);
+        const inkW = (ink.right - ink.left) * size.width;
+        const desiredLeft = Math.min(labelRight + 6, view.width - 12 - inkW);
+        const x = Math.max(hrStart.x, desiredLeft) - ink.left * size.width;
+        const y = (hrStart.y - 8) - ink.bottom * size.height;
+        const left = x + ink.left * size.width, right = x + ink.right * size.width;
+        const bottom = y + ink.bottom * size.height, top = y + ink.top * size.height;
+        if (left >= 0 && right <= view.width && bottom >= 0 && top <= view.height) {
+          return { x, y };
+        }
+      }
+
+      // Fallback on closing block ("With Regards" + "Adyapan", ignoring any manager name in between).
+      const regards = lines.find(l => /^(?:WITH\s+)?REGARDS\s*:?$/i.test(l.text));
+      const company = regards && lines.find(l =>
+        l !== regards && /^ADYAPAN\b/i.test(l.text)
+        && Math.abs(l.x - regards.x) < 35 && regards.y > l.y && regards.y - l.y < 95);
+      if (regards && company) {
+        const inkW = (ink.right - ink.left) * size.width;
+        const x = (view.width - 56 - inkW) - ink.left * size.width;
+        const blockMidY = (regards.upper + company.y) / 2;
+        const inkH = (ink.top - ink.bottom) * size.height;
+        const y = (blockMidY - inkH / 2) - ink.bottom * size.height;
+        const left = x + ink.left * size.width, right = x + ink.right * size.width;
+        const bottom = y + ink.bottom * size.height, top = y + ink.top * size.height;
+        const fits = left >= 0 && right <= view.width && bottom >= 0 && top <= view.height;
+        const overlaps = words.some(w => w.x < right && w.right > left && w.y < top && w.upper > bottom);
         if (fits && !overlaps) return { x, y };
       }
     } finally {
