@@ -185,7 +185,7 @@ test("HR invitation, phone onboarding, correction and idempotent PDF issuance", 
     png.height,
   ).data;
   expect(link).toBe(await hr.locator(".invite-url").getAttribute("href"));
-  expect(link).toBe("https://onbording.adyapan.com");
+  expect(link).toBe("https://onboarding.adyapan.com");
   await expect(hr.getByRole("link", {name:"Download QR"})).toHaveAttribute("href", qrUrl);
   await hr.context().grantPermissions(["clipboard-read", "clipboard-write"], {origin});
   await hr.getByRole("button", {name:"Copy link"}).click();
@@ -785,7 +785,7 @@ test("Excel import enables multiple registered interns through one shared link",
   expect(pendingBook.worksheets[0].getColumn(2).values).toContain(
     people[2].email,
   );
-  const sharedLink=await page.getByRole("link",{name:"https://onbording.adyapan.com",exact:true}).getAttribute("href");
+  const sharedLink=await page.getByRole("link",{name:"https://onboarding.adyapan.com",exact:true}).getAttribute("href");
   for(const person of people){
     const browser=await page.context().browser().newContext({baseURL:origin});
     const intern=await browser.newPage(); await intern.goto(new URL(sharedLink).pathname);
