@@ -372,6 +372,31 @@ textarea {
 input[type="file"] {
   font-size: 0.85rem;
 }
+.secret-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.secret-field input {
+  padding-right: 44px;
+}
+.secret-toggle {
+  position: absolute;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+}
+.secret-toggle:hover {
+  color: var(--ink);
+  background: rgba(23, 62, 52, 0.06);
+}
 fieldset {
   border: 1px solid var(--line);
   border-radius: 8px;

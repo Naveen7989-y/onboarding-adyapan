@@ -1,6 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
 import {
+  Eye,
+  EyeOff,
   FileText,
   ShieldCheck,
 } from "lucide-react";
@@ -19,6 +21,47 @@ import HrRoster, { type RosterView } from "./HrRoster";
 import IssuedOffer from "./IssuedOffer";
 import type { Permission } from "@shared/hr";
 const initialView: RosterView = { group: "awaiting", search: "", year: "", month: "", page: 1, size: 10 };
+
+function SecretField({
+  label,
+  name,
+  autoComplete,
+  maxLength,
+  spellCheck,
+}: {
+  label: string;
+  name: string;
+  autoComplete?: string;
+  maxLength?: number;
+  spellCheck?: boolean;
+}) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <label>
+      {label}
+      <span className="secret-field">
+        <input
+          required
+          type={visible ? "text" : "password"}
+          name={name}
+          autoComplete={autoComplete}
+          maxLength={maxLength}
+          spellCheck={spellCheck}
+        />
+        <button
+          type="button"
+          className="secret-toggle"
+          aria-label={`${visible ? "Hide" : "Show"} ${label.toLowerCase()}`}
+          aria-pressed={visible}
+          onClick={() => setVisible((v) => !v)}
+        >
+          {visible ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
+        </button>
+      </span>
+    </label>
+  );
+}
+
 export default function Workspace() {
   const [permissions, setPermissions] = useState<Permission[]>([]);
   const [rows, setRows] = useState<RosterRow[] | null>(null),
@@ -135,19 +178,18 @@ export default function Workspace() {
                 autoComplete="username"
               />
             </label>
-            <label>
-              Password
-              <input
-                required
-                type="password"
-                name="password"
-                autoComplete="current-password"
-              />
-            </label>
-            <label>
-              Access key
-              <input required name="accessKey" type="password" autoComplete="off" maxLength={256} spellCheck={false} />
-            </label>
+            <SecretField
+              label="Password"
+              name="password"
+              autoComplete="current-password"
+            />
+            <SecretField
+              label="Access key"
+              name="accessKey"
+              autoComplete="off"
+              maxLength={256}
+              spellCheck={false}
+            />
             <button className="button" disabled={working}>
               Sign in
             </button>

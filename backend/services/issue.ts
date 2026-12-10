@@ -151,23 +151,26 @@ function readPdfImage(page: PdfPage, id: string): Promise<DecodedImage | null> {
   ]);
 }
 
-function isWhitePixel(img: DecodedImage, ix: number, iy: number): boolean {
+function samplePixel(img: DecodedImage, ix: number, iy: number): { luma: number; spread: number } {
   const { width, height, kind, data } = img;
-  if (!data || ix < 0 || ix >= width || iy < 0 || iy >= height) return true;
+  if (!data || ix < 0 || ix >= width || iy < 0 || iy >= height) return { luma: 255, spread: 0 };
   if (kind === ImageKind.RGBA_32BPP || data.length === width * height * 4) {
     const p = (iy * width + ix) * 4;
-    return data[p + 3] < 32 || Math.min(data[p], data[p + 1], data[p + 2]) >= 210;
+    if (data[p + 3] < 32) return { luma: 255, spread: 0 };
+    const r = data[p], g = data[p + 1], b = data[p + 2];
+    return { luma: 0.299 * r + 0.587 * g + 0.114 * b, spread: Math.max(r, g, b) - Math.min(r, g, b) };
   }
   if (kind === ImageKind.RGB_24BPP || data.length === width * height * 3) {
     const p = (iy * width + ix) * 3;
-    return Math.min(data[p], data[p + 1], data[p + 2]) >= 210;
+    const r = data[p], g = data[p + 1], b = data[p + 2];
+    return { luma: 0.299 * r + 0.587 * g + 0.114 * b, spread: Math.max(r, g, b) - Math.min(r, g, b) };
   }
   if (data.length === width * height) {
-    return data[iy * width + ix] >= 210;
+    return { luma: data[iy * width + ix], spread: 0 };
   }
   const stride = (width + 7) >> 3;
   const byte = data[iy * stride + (ix >> 3)];
-  return ((byte >> (7 - (ix & 7))) & 1) === 1;
+  return { luma: ((byte >> (7 - (ix & 7))) & 1) === 1 ? 255 : 0, spread: 0 };
 }
 
 async function placeOnScannedPage(
@@ -189,9 +192,9 @@ async function placeOnScannedPage(
   const det = a * d - b * c;
   if (Math.abs(det) < 1e-6) return undefined;
 
-  const cols = 120;
-  const rows = 168;
-  const white: boolean[][] = Array.from({ length: rows }, (_, row) => {
+  const cols = 160;
+  const rows = 224;
+  const samples = Array.from({ length: rows }, (_, row) => {
     const vy = ((row + 0.5) / rows) * view.height;
     const top = view.height - vy;
     return Array.from({ length: cols }, (_, col) => {
@@ -200,10 +203,33 @@ async function placeOnScannedPage(
       const dy = top - f;
       const u = (d * dx - c * dy) / det;
       const v = (-b * dx + a * dy) / det;
-      if (u < 0 || u >= 1 || v < 0 || v >= 1) return true;
-      return isWhitePixel(img, Math.floor(u * img.width), Math.floor((1 - v) * img.height));
+      if (u < 0 || u >= 1 || v < 0 || v >= 1) return { luma: 255, spread: 0 };
+      return samplePixel(img, Math.floor(u * img.width), Math.floor((1 - v) * img.height));
     });
   });
+
+  // Local 9x9 window (step 2) 80th-percentile of neutral pixels handles uneven phone shadows and glare.
+  const white: boolean[][] = Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, col) => {
+      const cell = samples[r][col];
+      if (cell.spread > 38 || cell.luma < 70) return false;
+      const vals: number[] = [];
+      for (let dr = -4; dr <= 4; dr += 2) {
+        const rr = r + dr;
+        if (rr < 0 || rr >= rows) continue;
+        for (let dc = -4; dc <= 4; dc += 2) {
+          const cc = col + dc;
+          if (cc < 0 || cc >= cols) continue;
+          const nb = samples[rr][cc];
+          if (nb.spread <= 38 && nb.luma >= 70) vals.push(nb.luma);
+        }
+      }
+      if (!vals.length) return false;
+      vals.sort((x, y) => x - y);
+      const localPaper = vals[Math.floor(vals.length * 0.8)];
+      return localPaper - cell.luma < 22;
+    }),
+  );
 
   const whiteFraction = (box: Box) => {
     const c0 = Math.max(0, Math.floor((box.x / view.width) * cols));
@@ -220,15 +246,143 @@ async function placeOnScannedPage(
     return total ? clean / total : 0;
   };
 
+  // Locate the paper bounding box inside phone photos (excluding colored desk edges).
+  const cMidStart = Math.floor(cols * 0.12), cMidEnd = Math.floor(cols * 0.88);
+  const rowIsPaper = (r: number) => {
+    let cleanCols = 0;
+    for (let col = cMidStart; col <= cMidEnd; col++) if (white[r][col]) cleanCols++;
+    return cleanCols >= (cMidEnd - cMidStart + 1) * 0.35;
+  };
+  let paperBottomRow = 0;
+  for (let r = 0; r < Math.floor(rows * 0.45); r++) {
+    if (rowIsPaper(r)) { paperBottomRow = r; break; }
+  }
+  let paperTopRow = rows - 1;
+  for (let r = rows - 1; r > Math.floor(rows * 0.55); r--) {
+    if (rowIsPaper(r)) { paperTopRow = r; break; }
+  }
+  const rMidStart = Math.max(paperBottomRow + 4, Math.floor(rows * 0.1)), rMidEnd = Math.min(paperTopRow - 4, Math.floor(rows * 0.5));
+  const colIsPaper = (col: number) => {
+    let cleanRows = 0;
+    for (let r = rMidStart; r <= rMidEnd; r++) if (white[r][col]) cleanRows++;
+    return cleanRows >= Math.max(1, (rMidEnd - rMidStart + 1) * 0.35);
+  };
+  let paperLeftCol = 0;
+  for (let col = 0; col < Math.floor(cols * 0.4); col++) {
+    if (colIsPaper(col)) { paperLeftCol = col; break; }
+  }
+  let paperRightCol = cols - 1;
+  for (let col = cols - 1; col > Math.floor(cols * 0.6); col--) {
+    if (colIsPaper(col)) { paperRightCol = col; break; }
+  }
+
+  const paperBottomY = (paperBottomRow / rows) * view.height;
+  const paperTopY = ((paperTopRow + 1) / rows) * view.height;
+  const paperLeftX = (paperLeftCol / cols) * view.width;
+  const paperRightX = ((paperRightCol + 1) / cols) * view.width;
+  const paperW = Math.max(view.width * 0.5, paperRightX - paperLeftX);
+  const paperH = Math.max(view.height * 0.5, paperTopY - paperBottomY);
+
   const inkW = (ink.right - ink.left) * size.width;
   const inkH = (ink.top - ink.bottom) * size.height;
-  const sideMargin = Math.max(inset, 36 * s);
+  const sideMargin = Math.max(inset, 24 * s);
 
-  // 1. Half-filled scanned page: find lowest interior ink row above the 4% scanner border.
-  const minRow = Math.floor(rows * 0.04);
-  const cStart = Math.floor(cols * 0.05), cEnd = Math.floor(cols * 0.95);
+  // 1. Detect the right-column Acceptance stack ("For SR'S ADYAPAN..." / "HR Manager: ___" / "Date: ___").
+  const sigC0 = Math.max(paperLeftCol, Math.floor(((paperLeftX + paperW * 0.50) / view.width) * cols));
+  const sigC1 = Math.min(paperRightCol, Math.floor(((paperRightX - paperW * 0.03) / view.width) * cols));
+  const sigR0 = Math.max(paperBottomRow + Math.floor(rows * 0.04), 0);
+  const sigR1 = Math.min(paperTopRow, Math.floor(((paperBottomY + paperH * 0.44) / view.height) * rows));
+
+  type ScanBand = { rMin: number; rMax: number; yMid: number; yBot: number; yTop: number; xMin: number; xMax: number };
+  const bands: ScanBand[] = [];
+  let cur: { rMin: number; rMax: number; cMin: number; cMax: number } | null = null;
+  for (let r = sigR0; r <= sigR1; r++) {
+    let dark = 0, cMin = cols, cMax = -1;
+    for (let col = sigC0; col <= sigC1; col++) {
+      if (!white[r][col]) {
+        dark++;
+        if (col < cMin) cMin = col;
+        if (col > cMax) cMax = col;
+      }
+    }
+    if (dark >= 3) {
+      if (cur && r - cur.rMax <= 2) {
+        cur.rMax = r;
+        cur.cMin = Math.min(cur.cMin, cMin);
+        cur.cMax = Math.max(cur.cMax, cMax);
+      } else {
+        if (cur) {
+          bands.push({
+            rMin: cur.rMin, rMax: cur.rMax,
+            yBot: (cur.rMin / rows) * view.height,
+            yTop: ((cur.rMax + 1) / rows) * view.height,
+            yMid: ((cur.rMin + cur.rMax + 1) / 2 / rows) * view.height,
+            xMin: (cur.cMin / cols) * view.width,
+            xMax: ((cur.cMax + 1) / cols) * view.width,
+          });
+        }
+        cur = { rMin: r, rMax: r, cMin, cMax };
+      }
+    }
+  }
+  if (cur) {
+    bands.push({
+      rMin: cur.rMin, rMax: cur.rMax,
+      yBot: (cur.rMin / rows) * view.height,
+      yTop: ((cur.rMax + 1) / rows) * view.height,
+      yMid: ((cur.rMin + cur.rMax + 1) / 2 / rows) * view.height,
+      xMin: (cur.cMin / cols) * view.width,
+      xMax: ((cur.cMax + 1) / cols) * view.width,
+    });
+  }
+
+  // Filter out tall blocks (paragraphs) — signature label lines are thin horizontal rows (< 4.5% of paper height).
+  const lineBands = bands.filter(b => b.yTop - b.yBot <= paperH * 0.045);
+  const minGap = paperH * 0.011, maxGap = paperH * 0.072;
+  const placeOnHrBand = (hr: ScanBand, date?: ScanBand) => {
+    const labelEnd = hr.xMin + paperW * 0.11;
+    const rawLeft = Math.max(paperLeftX + paperW * 0.51, Math.min(labelEnd, paperRightX - sideMargin - inkW));
+    const leftX = Math.min(rawLeft, paperRightX - sideMargin - inkW);
+    const x = leftX - ink.left * size.width;
+    const targetBottom = date ? Math.max(date.yTop + 1.5 * s, hr.yBot - 4 * s) : hr.yBot - 4 * s;
+    const y = targetBottom - ink.bottom * size.height;
+    const box = stampInkBox(x, y, size, ink);
+    return fitsWithin(box, view.width, view.height) && box.y >= paperBottomY + 4 * s ? { x, y } : undefined;
+  };
+
+  for (let i = 0; i < lineBands.length; i++) {
+    for (let j = i + 1; j < lineBands.length; j++) {
+      const date = lineBands[i], hr = lineBands[j];
+      const d1 = hr.yMid - date.yMid;
+      if (d1 < minGap || d1 > maxGap || Math.abs(hr.xMin - date.xMin) > paperW * 0.12) continue;
+      for (let k = j + 1; k < lineBands.length; k++) {
+        const company = lineBands[k];
+        const d2 = company.yMid - hr.yMid;
+        if (d2 >= minGap && d2 <= maxGap && Math.abs(company.xMin - hr.xMin) <= paperW * 0.12) {
+          const hit = placeOnHrBand(hr, date);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < lineBands.length; i++) {
+    for (let j = i + 1; j < lineBands.length; j++) {
+      const date = lineBands[i], hr = lineBands[j];
+      const d1 = hr.yMid - date.yMid;
+      if (d1 >= minGap && d1 <= maxGap && Math.abs(hr.xMin - date.xMin) <= paperW * 0.12
+        && hr.yMid >= paperBottomY + paperH * 0.10 && hr.xMin <= paperLeftX + paperW * 0.70) {
+        const hit = placeOnHrBand(hr, date);
+        if (hit) return hit;
+      }
+    }
+  }
+
+  // 2. Half-filled scan/photo: find lowest interior ink row inside the paper bounds.
+  const cStart = Math.max(paperLeftCol + 2, Math.floor(cols * 0.08));
+  const cEnd = Math.min(paperRightCol - 2, Math.floor(cols * 0.92));
+  const minRow = Math.max(Math.floor(rows * 0.04), paperBottomRow + Math.floor(rows * 0.02));
   let lowestInkRow = -1;
-  for (let r = minRow; r < Math.floor(rows * 0.96); r++) {
+  for (let r = minRow; r < Math.min(paperTopRow, Math.floor(rows * 0.96)); r++) {
     let dark = 0;
     for (let col = cStart; col <= cEnd; col++) if (!white[r][col]) dark++;
     if (dark >= Math.max(2, Math.floor((cEnd - cStart + 1) * 0.02))) {
@@ -236,39 +390,43 @@ async function placeOnScannedPage(
       break;
     }
   }
-  const lowestInkY = lowestInkRow >= 0 ? (lowestInkRow / rows) * view.height : view.height;
-  const floorMargin = Math.max(inset, view.height * 0.04);
+  const lowestInkY = lowestInkRow >= 0 ? (lowestInkRow / rows) * view.height : paperTopY;
+  const floorMargin = Math.max(inset, view.height * 0.04, paperBottomY + 8 * s);
   if (lowestInkY >= inkH + 20 * s + floorMargin) {
     const gap = Math.min(20 * s, Math.max(8 * s, (lowestInkY - floorMargin - inkH) * 0.25));
     const y = lowestInkY - gap - inkH - ink.bottom * size.height;
-    const x = view.width - sideMargin - inkW - ink.left * size.width;
+    const x = paperRightX - Math.max(sideMargin, 36 * s) - inkW - ink.left * size.width;
     const box = stampInkBox(x, y, size, ink);
-    if (fitsWithin(box, view.width, view.height) && whiteFraction(box) >= 0.97) {
+    if (fitsWithin(box, view.width, view.height) && whiteFraction(box) >= 0.95) {
       return { x, y };
     }
   }
 
-  // 2. Find clean white space inside the lower-right of the scan (signature area first, then lower margin).
-  const tryZone = (yMin: number, yMax: number, minClean: number) => {
-    const xRight = view.width - sideMargin - inkW;
-    const xLeft = Math.max(sideMargin, view.width * 0.45);
+  // 3. Fallback: prefer the HR signature band inside the lower-right of the paper before lower margin.
+  const tryZone = (yMin: number, yMax: number, minClean: number, pickBest = false) => {
+    const xRight = paperRightX - sideMargin - inkW;
+    const xLeft = Math.max(paperLeftX + sideMargin, paperLeftX + paperW * 0.45);
+    let best: { x: number; y: number; score: number } | undefined;
     for (let targetY = yMin; targetY <= yMax; targetY += 8 * s) {
       for (let leftX = xRight; leftX >= xLeft; leftX -= 14 * s) {
         const x = leftX - ink.left * size.width;
         const y = targetY - ink.bottom * size.height;
         const box = stampInkBox(x, y, size, ink);
-        if (fitsWithin(box, view.width, view.height) && whiteFraction(box) >= minClean) {
-          return { x, y };
-        }
+        if (!fitsWithin(box, view.width, view.height)) continue;
+        const score = whiteFraction(box);
+        if (score < minClean) continue;
+        if (!pickBest) return { x, y };
+        if (!best || score > best.score) best = { x, y, score };
       }
     }
-    return undefined;
+    return best ? { x: best.x, y: best.y } : undefined;
   };
 
+  const yFloor = Math.max(inset, paperBottomY + 6 * s);
   return (
-    tryZone(view.height * 0.11, view.height * 0.30, 0.97) ??
-    tryZone(view.height * 0.13, view.height * 0.28, 0.93) ??
-    tryZone(Math.max(inset, view.height * 0.035), view.height * 0.11, 0.97)
+    tryZone(Math.max(yFloor, paperBottomY + paperH * 0.15), paperBottomY + paperH * 0.34, 0.94) ??
+    tryZone(Math.max(yFloor, paperBottomY + paperH * 0.16), paperBottomY + paperH * 0.31, 0.76, true) ??
+    tryZone(yFloor, paperBottomY + paperH * 0.15, 0.95)
   );
 }
 
@@ -407,7 +565,7 @@ async function findHrSignatureSpace(
 
       // 2. Match the inline "HR Manager:" signature line (with "For ... Adyapan" above or "Date:" below).
       for (const line of [...tightLines, ...lines]) {
-        if (!/^HR\s+MANAGER\s*:/i.test(line.text)) continue;
+        if (!/^(?:HR|HUMAN\s+RESOURCES)\s+MANAGER\b/i.test(line.text)) continue;
         const hrStart = line.words[0];
         const colonWord = line.words.find(w => w.text.includes(":")) ?? line.words[line.words.length - 1];
         const hasCompanyAbove = tightLines.some(other =>
@@ -415,7 +573,7 @@ async function findHrSignatureSpace(
           && Math.abs(other.x - hrStart.x) < 40 * s && /\b(?:FOR|ADYAPAN)\b/i.test(other.text));
         const dateLine = tightLines.find(other =>
           other !== line && hrStart.y > other.y && hrStart.y - other.y < 55 * s
-          && Math.abs(other.x - hrStart.x) < 40 * s && /\bDATE\s*:/i.test(other.text));
+          && Math.abs(other.x - hrStart.x) < 40 * s && /\bDATE\s*:?/i.test(other.text));
         if (!hasCompanyAbove && !dateLine) continue;
 
         const labelRight = /:\s*$/.test(colonWord.text)
@@ -434,7 +592,7 @@ async function findHrSignatureSpace(
 
       // 3. Match "Authorised/Authorized Signatory" block if present.
       for (const line of tightLines) {
-        if (!/^(?:AUTHORI[SZ]ED\s+SIGNATORY|FOR\s+ADYAPAN\b.*)$/i.test(line.text)) continue;
+        if (!/^(?:AUTHORI[SZ]ED\s+SIGNATORY|FOR\s+(?:SR'?S\s+)?ADYAPAN\b.*)$/i.test(line.text)) continue;
         const x = (line.x + line.right - (ink.left + ink.right) * size.width) / 2;
         const y = (line.upper + 4 * s) - ink.bottom * size.height;
         const box = stampInkBox(x, y, size, ink);
