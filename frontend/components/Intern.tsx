@@ -99,7 +99,7 @@ export default function Intern({ token }: { token: string }) {
       else
         setStep(
           result.requirements.every((r) =>
-            result.files.some((f) => f.slot === r.id),
+            isOptionalDocument(r) || result.files.some((f) => f.slot === r.id),
           )
             ? 2
             : 1,

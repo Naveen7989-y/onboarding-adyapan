@@ -281,7 +281,10 @@ export async function internAction(id: string, action: string, data: FormData, r
         name: inv.draft.name || inv.name,
         email: inv.email,
         draft: inv.draft,
-        files: [...docs.map((f) => f!.id), ...signedPolicies.map(p => p.fileId)],
+        files: [
+          ...docs.filter((f): f is NonNullable<typeof f> => Boolean(f)).map((f) => f.id),
+          ...signedPolicies.map(p => p.fileId),
+        ],
         terms: [
           inv.terms,
           ...inv.policies.map(policy => [
